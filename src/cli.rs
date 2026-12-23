@@ -72,6 +72,13 @@ pub fn run(args: &[String], data_dir: &Path) -> i32 {
             return 2;
         }
     };
+    if let Action::Preset(name) = &action {
+        // Checked here, because a running DisplayForge cannot answer.
+        if Settings::load(data_dir).preset(name).is_none() {
+            eprintln!("DisplayForge: there is no preset called \"{name}\".");
+            return 2;
+        }
+    }
     // Hand over to a running DisplayForge when there is one.
     let handover = match &action {
         Action::Brightness { value, monitor } => Some(match monitor {
@@ -102,6 +109,7 @@ pub fn run(args: &[String], data_dir: &Path) -> i32 {
         Box::new(crate::mock::MockDisplays::new(Vec::new())),
         Box::new(|| {}),
     );
+    core.hardware_only = true;
     let start = Instant::now();
     while !core.controller.ready() && start.elapsed() < Duration::from_secs(30) {
         std::thread::sleep(Duration::from_millis(50));

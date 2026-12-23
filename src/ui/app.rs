@@ -594,6 +594,9 @@ impl App {
 
     fn central(&mut self, ctx: &egui::Context) {
         let p = pal_ctx(ctx);
+        if self.tab != Tab::Settings {
+            self.settings_page.finish_rename(&mut self.core);
+        }
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
@@ -739,6 +742,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.display.revert_on_exit(&mut self.core);
+        self.settings_page.finish_rename(&mut self.core);
         self.core.flush();
         if let Ok(mut waker) = self.core.shared.waker.lock() {
             *waker = None;

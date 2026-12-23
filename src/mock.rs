@@ -84,6 +84,13 @@ impl MockBackend {
         }
     }
 
+    /// The monitor stops answering for this feature (until the next `put`).
+    pub fn forget(&self, key: &str, feature: Feature) {
+        if let Ok(mut v) = self.values.lock() {
+            v.remove(&(key.to_string(), feature.vcp()));
+        }
+    }
+
     pub fn value(&self, key: &str, feature: Feature) -> Option<u32> {
         self.values
             .lock()

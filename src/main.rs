@@ -96,6 +96,14 @@ fn main() -> eframe::Result<()> {
             control: Some(engine.control()),
         };
         let result = ui::run(options, window_icon());
+        // For testing what happens after the window closed, without touching
+        // the system: stay for this many seconds, as in the notification area.
+        let linger = std::env::var("DISPLAYFORGE_LINGER")
+            .ok()
+            .and_then(|s| s.parse().ok());
+        if let Some(secs) = linger {
+            let _ = engine.wait_request_until(Some(std::time::Duration::from_secs(secs)));
+        }
         engine.stop();
         return result;
     }
@@ -106,13 +114,18 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     };
 
-    let settings = Settings::load(&data_dir);
+    let (settings, note) = Settings::load_checked(&data_dir);
     let shared = Arc::new(Shared::new(
         data_dir.clone(),
         settings,
         Arc::new(displayforge::timeutil::SystemTz),
         false,
     ));
+    if note.is_some() {
+        if let Ok(mut live) = shared.live.lock() {
+            live.notice = note;
+        }
+    }
     let engine = Engine::start(
         shared.clone(),
         Box::new(displayforge::hw::WinBackend::new()),
@@ -153,7 +166,11 @@ fn main() -> eframe::Result<()> {
                 break;
             }
             // A request that arrived while the window was closing.
-            let pending = shared.take_requests();
+            let mut pending = shared.take_requests();
+            if mode == Mode::Flyout {
+                // A click on the icon while the panel is open closes it.
+                pending.retain(|r| *r != UiRequest::Flyout);
+            }
             if let Some(r) = pending.into_iter().last() {
                 next = Some(r);
                 continue;

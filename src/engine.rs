@@ -291,11 +291,29 @@ impl Engine {
         &self.shared
     }
 
-    /// Blocks until the tray (or a second start) asks for the window.
+    /// Waits until the tray (or a second start) asks for the window.
+    ///
+    /// Called on the main thread, which still owns the windows left over from
+    /// the closed one (winit keeps them for the next). Their messages must be
+    /// handled meanwhile, or Windows reports DisplayForge as not responding.
     pub fn wait_request(&self) -> UiRequest {
-        match self.requests.lock() {
-            Ok(rx) => rx.recv().unwrap_or(UiRequest::Quit),
-            Err(_) => UiRequest::Quit,
+        self.wait_request_until(None).unwrap_or(UiRequest::Quit)
+    }
+
+    /// Like [`Engine::wait_request`], but gives up after `limit`.
+    pub fn wait_request_until(&self, limit: Option<std::time::Duration>) -> Option<UiRequest> {
+        use std::sync::mpsc::TryRecvError;
+        let start = std::time::Instant::now();
+        loop {
+            match self.requests.lock().map(|rx| rx.try_recv()) {
+                Ok(Ok(r)) => return Some(r),
+                Ok(Err(TryRecvError::Empty)) => {}
+                Ok(Err(TryRecvError::Disconnected)) | Err(_) => return Some(UiRequest::Quit),
+            }
+            if limit.is_some_and(|l| start.elapsed() >= l) {
+                return None;
+            }
+            crate::sys::pump_messages(100);
         }
     }
 
@@ -330,4 +348,76 @@ pub fn signal_running(request: &UiRequest) -> bool {
         UiRequest::Quit => "quit".to_string(),
     };
     crate::service::send_text(&text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use windows::core::w;
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, SendMessageTimeoutW, HMENU, SMTO_ABORTIFHUNG,
+        WINDOW_EX_STYLE, WM_NULL, WS_POPUP,
+    };
+
+    /// The window that was closed must keep answering while DisplayForge waits
+    /// in the notification area ("Not responding" otherwise).
+    #[test]
+    fn windows_of_the_waiting_thread_keep_answering() {
+        let engine = Engine::start(
+            crate::demo::shared(),
+            Box::new(crate::demo::backend()),
+            Box::new(crate::mock::MockDisplays::new(crate::demo::displays())),
+            EngineOptions { system: false },
+        );
+        // SAFETY: a hidden window of this thread, destroyed below.
+        let window = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("DisplayForge test"),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                HWND::default(),
+                HMENU::default(),
+                HINSTANCE::default(),
+                None,
+            )
+        }
+        .unwrap();
+        let raw = window.0 as isize;
+        let probe = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            let start = Instant::now();
+            // SAFETY: a no-op message to the window above, limited in time.
+            let answered = unsafe {
+                SendMessageTimeoutW(
+                    HWND(raw as *mut core::ffi::c_void),
+                    WM_NULL,
+                    WPARAM(0),
+                    LPARAM(0),
+                    SMTO_ABORTIFHUNG,
+                    1500,
+                    None,
+                )
+            };
+            (answered.0 != 0, start.elapsed())
+        });
+        assert_eq!(
+            engine.wait_request_until(Some(Duration::from_secs(2))),
+            None
+        );
+        let (answered, took) = probe.join().unwrap();
+        assert!(answered, "no answer after {took:?}");
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        // SAFETY: created above on this thread.
+        unsafe {
+            let _ = DestroyWindow(window);
+        }
+        engine.stop();
+    }
 }

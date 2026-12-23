@@ -14,7 +14,11 @@
 //!   (or drop). After `rescan` the remembered ramps are applied again,
 //!   because Windows resets gamma on display changes.
 //! - A backend error is shown in the monitor's `error` until the next success.
-use crate::model::{Backend, Feature, GammaRamp, Level, Monitor};
+//!   A continuous value that could not be written is kept and tried again by
+//!   [`Controller::refresh`] (a monitor that is still waking up refuses writes).
+//! - [`Controller::refresh`] also reads brightness back, so a change made with
+//!   the laptop's keys or the monitor's own buttons is noticed.
+use crate::model::{Backend, Connection, Feature, GammaRamp, Level, Monitor};
 use crate::transition::Fade;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -29,7 +33,28 @@ pub struct MonitorSnapshot {
     pub levels: BTreeMap<Feature, Level>,
     pub error: Option<String>,
     pub fading: bool,
+    /// Goes up each time brightness was found changed by something else (the
+    /// laptop's keys, the monitor's own buttons, another program).
+    pub outside: u32,
+    /// Brightness requests taken in so far. A reader that has sent more than
+    /// this knows that `levels` and `outside` are from before its last one.
+    pub handled: u32,
 }
+
+/// What [`Controller::refresh`] looks at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refresh {
+    /// Cheap enough for every few seconds: built-in panels, monitors whose
+    /// brightness is still unknown, and writes that failed.
+    Poll,
+    /// Brightness of every monitor (a window opens).
+    Brightness,
+    /// Every supported setting (asked for by the user).
+    Everything,
+}
+
+/// How often a failed write or read is tried again by [`Refresh::Poll`].
+const MAX_TRIES: u32 = 12;
 
 /// Results of [`Controller::read_all`]: (VCP code, value or error).
 pub type VcpDump = Vec<(u8, Result<Level, String>)>;
@@ -54,6 +79,7 @@ enum Msg {
         ramp: Option<Box<GammaRamp>>,
     },
     Rescan,
+    Refresh(Refresh),
     ReadAll {
         key: String,
         reply: Sender<VcpDump>,
@@ -102,6 +128,10 @@ impl Controller {
             last_write: HashMap::new(),
             gamma: BTreeMap::new(),
             touched: BTreeSet::new(),
+            settled: HashMap::new(),
+            failed: BTreeMap::new(),
+            read_tries: HashMap::new(),
+            handled: HashMap::new(),
             epoch: Instant::now(),
             published: None,
         };
@@ -160,6 +190,11 @@ impl Controller {
     /// that are still connected are kept; new monitors are read.
     pub fn rescan(&self) {
         self.send(Msg::Rescan);
+    }
+
+    /// Reads values back and tries failed writes again (see [`Refresh`]).
+    pub fn refresh(&self, what: Refresh) {
+        self.send(Msg::Refresh(what));
     }
 
     /// Sets a continuous feature to a percentage of its maximum, fading over `fade_ms`.
@@ -277,6 +312,15 @@ struct Worker {
     gamma: BTreeMap<String, GammaRamp>,
     /// Monitors whose ramp was ever changed.
     touched: BTreeSet<String>,
+    /// The brightness each monitor reported once our last write had settled
+    /// (panels round to their own steps, so it may differ from what was sent).
+    settled: HashMap<String, u32>,
+    /// Continuous values that could not be written: (raw value, tries so far).
+    failed: BTreeMap<(String, Feature), (u32, u32)>,
+    /// Tries to read a brightness that is still unknown.
+    read_tries: HashMap<String, u32>,
+    /// Brightness requests per monitor key, connected or not.
+    handled: HashMap<String, u32>,
     epoch: Instant,
     published: Option<Vec<MonitorSnapshot>>,
 }
@@ -347,6 +391,7 @@ impl Worker {
                         ramps.insert(key, ramp.map(|r| *r));
                     }
                     Msg::Rescan => self.rescan(),
+                    Msg::Refresh(what) => self.refresh(what),
                     Msg::ReadAll { key, reply } => {
                         let _ = reply.send(self.read_all(&key));
                     }
@@ -391,6 +436,10 @@ impl Worker {
                 }
             }
         }
+        match levels.get(&Feature::Brightness) {
+            Some(l) => self.settled.insert(monitor.key.clone(), l.value),
+            None => self.settled.remove(&monitor.key),
+        };
         // Some monitors do not answer for every code; only an error when nothing could be read.
         let error = if levels.is_empty() { first_error } else { None };
         MonitorSnapshot {
@@ -398,6 +447,90 @@ impl Worker {
             levels,
             error,
             fading: false,
+            outside: 0,
+            handled: 0,
+        }
+    }
+
+    fn refresh(&mut self, what: Refresh) {
+        let all = what != Refresh::Poll;
+        // Writes that failed, now that the monitor may be awake.
+        let now = self.now_ms();
+        for (k, (target, tries)) in std::mem::take(&mut self.failed) {
+            if self.jobs.contains_key(&k) || self.find(&k.0).is_none() {
+                continue;
+            }
+            if tries >= MAX_TRIES && !all {
+                self.failed.insert(k, (target, tries));
+                continue;
+            }
+            self.failed.insert(k.clone(), (target, tries + 1));
+            self.jobs.insert(
+                k,
+                Job {
+                    target,
+                    fade: None,
+                    next_ms: now,
+                },
+            );
+        }
+        for i in 0..self.monitors.len() {
+            let key = self.monitors[i].monitor.key.clone();
+            // A fade or a write is on its way: what is read now means nothing.
+            if self.jobs.keys().any(|(k, _)| *k == key) {
+                continue;
+            }
+            if self.monitors[i].monitor.supports(Feature::Brightness) {
+                let known = self.monitors[i].levels.contains_key(&Feature::Brightness);
+                let wanted = match what {
+                    Refresh::Poll if known => {
+                        self.monitors[i].monitor.connection == Connection::Internal
+                    }
+                    Refresh::Poll => {
+                        let tries = self.read_tries.entry(key.clone()).or_insert(0);
+                        *tries += 1;
+                        *tries <= MAX_TRIES
+                    }
+                    _ => true,
+                };
+                if wanted {
+                    if let Ok(read) = self.backend.get(&key, Feature::Brightness) {
+                        self.brightness_read(i, read);
+                    }
+                }
+            }
+            if what == Refresh::Everything {
+                for f in self.monitors[i].monitor.features.clone() {
+                    if f == Feature::Brightness {
+                        continue;
+                    }
+                    if let Ok(l) = self.backend.get(&key, f) {
+                        self.monitors[i].levels.insert(f, l);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Takes in a brightness that was read back.
+    fn brightness_read(&mut self, i: usize, read: Level) {
+        let key = self.monitors[i].monitor.key.clone();
+        self.read_tries.remove(&key);
+        let Some(known) = self.monitors[i].levels.get(&Feature::Brightness).copied() else {
+            // The first answer of a monitor that was silent until now.
+            self.settled.insert(key, read.value);
+            self.monitors[i].levels.insert(Feature::Brightness, read);
+            self.monitors[i].error = None;
+            return;
+        };
+        let changed = match self.settled.insert(key, read.value) {
+            Some(before) => before != read.value,
+            // First look after a write of ours: allow for the panel's own steps.
+            None => known.value.abs_diff(read.value) > (known.max / 20).max(1),
+        };
+        if changed {
+            self.monitors[i].levels.insert(Feature::Brightness, read);
+            self.monitors[i].outside = self.monitors[i].outside.wrapping_add(1);
         }
     }
 
@@ -423,6 +556,11 @@ impl Worker {
             .map(|m| m.monitor.key.clone())
             .collect();
         self.jobs.retain(|(key, _), _| present.contains(key));
+        self.failed.retain(|(key, _), _| present.contains(key));
+        self.read_tries.clear();
+        for f in self.failed.values_mut() {
+            f.1 = 0;
+        }
         // A display change usually resets gamma: put the ramps back.
         let ramps: Vec<(String, GammaRamp)> = self
             .gamma
@@ -464,9 +602,13 @@ impl Worker {
         if !feature.continuous() {
             return self.queue_raw(key, feature, percent);
         }
+        if feature == Feature::Brightness {
+            *self.handled.entry(key.to_string()).or_insert(0) += 1;
+        }
         let Some(i) = self.find(key) else { return };
         let now = self.now_ms();
         self.jobs.remove(&(key.to_string(), feature));
+        self.failed.remove(&(key.to_string(), feature));
         let known = match self.monitors[i].levels.get(&feature) {
             Some(l) => Some(*l),
             None => match self.backend.get(key, feature) {
@@ -503,6 +645,7 @@ impl Worker {
     fn queue_raw(&mut self, key: &str, feature: Feature, raw: u32) {
         let Some(i) = self.find(key) else { return };
         self.jobs.remove(&(key.to_string(), feature));
+        self.failed.remove(&(key.to_string(), feature));
         // Codes such as the input are always sent (the monitor may have been
         // switched with its own buttons); levels are skipped when unchanged.
         if feature.continuous()
@@ -561,6 +704,9 @@ impl Worker {
                     .value = value;
             }
         }
+        if ok && feature == Feature::Brightness {
+            self.settled.remove(key);
+        }
         self.note(key, result.map_err(|e| e.0));
         ok
     }
@@ -596,11 +742,18 @@ impl Worker {
             if force || current != Some(value) {
                 written.insert(key.clone());
                 if !self.write(key, feature, value) {
+                    // Codes (input, power) are not repeated later: by then
+                    // the user may want something else.
+                    if feature.continuous() {
+                        let tries = self.failed.get(&k).map_or(0, |f| f.1);
+                        self.failed.insert(k.clone(), (job.target, tries));
+                    }
                     self.jobs.remove(&k);
                     continue;
                 }
             }
             if finished {
+                self.failed.remove(&k);
                 self.jobs.remove(&k);
             } else if let Some(j) = self.jobs.get_mut(&k) {
                 j.next_ms = now + interval.max(TICK_MS);
@@ -643,6 +796,7 @@ impl Worker {
     fn publish(&mut self) {
         let mut snap = self.monitors.clone();
         for m in &mut snap {
+            m.handled = self.handled.get(&m.monitor.key).copied().unwrap_or(0);
             m.fading = self
                 .jobs
                 .iter()
@@ -663,7 +817,7 @@ impl Worker {
 mod tests {
     use super::*;
     use crate::mock::MockBackend;
-    use crate::model::{Capabilities, Connection, HwError, PxRect};
+    use crate::model::{Capabilities, HwError, PxRect};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     fn monitor(key: &str, features: &[Feature]) -> Monitor {
@@ -1027,6 +1181,75 @@ mod tests {
         c.set_percent("nope", Feature::Brightness, 10, 0);
         assert!(c.wait_idle(WAIT));
         assert!(mock.log().writes.is_empty());
+        c.stop();
+    }
+
+    #[test]
+    fn refresh_notices_changes_made_elsewhere() {
+        let mut laptop = monitor("L", &[Feature::Brightness]);
+        laptop.connection = Connection::Internal;
+        let mock = MockBackend::new(vec![monitor("A", BASIC), laptop]);
+        let (c, _) = start(mock.clone());
+        let outside = |c: &Controller, key: &str| {
+            c.snapshot()
+                .into_iter()
+                .find(|m| m.monitor.key == key)
+                .map(|m| m.outside)
+        };
+        // The brightness keys of the laptop, the buttons of the monitor.
+        mock.put("L", Feature::Brightness, 20, 100);
+        mock.put("A", Feature::Brightness, 90, 100);
+        mock.put("A", Feature::InputSource, 0x11, 0);
+        c.refresh(Refresh::Poll);
+        assert!(c.wait_idle(WAIT));
+        assert_eq!(level(&c, "L", Feature::Brightness), Some(20));
+        assert_eq!(outside(&c, "L"), Some(1));
+        // External monitors are slow to ask: not in the regular poll.
+        assert_eq!(level(&c, "A", Feature::Brightness), Some(60));
+        c.refresh(Refresh::Everything);
+        assert!(c.wait_idle(WAIT));
+        assert_eq!(level(&c, "A", Feature::Brightness), Some(90));
+        assert_eq!(level(&c, "A", Feature::InputSource), Some(0x11));
+        assert_eq!(outside(&c, "A"), Some(1));
+        assert_eq!(outside(&c, "L"), Some(1));
+        // Back to the value we last knew is a real write now.
+        c.set_percent("L", Feature::Brightness, 60, 0);
+        assert!(c.wait_idle(WAIT));
+        assert_eq!(mock.value("L", Feature::Brightness), Some(60));
+        // A panel that rounds what we sent has not been changed by anyone.
+        mock.put("L", Feature::Brightness, 62, 100);
+        c.refresh(Refresh::Poll);
+        c.refresh(Refresh::Poll);
+        assert!(c.wait_idle(WAIT));
+        assert_eq!(outside(&c, "L"), Some(1));
+        assert_eq!(level(&c, "L", Feature::Brightness), Some(60));
+        c.stop();
+    }
+
+    #[test]
+    fn failed_writes_are_tried_again_on_refresh() {
+        let mock = MockBackend::new(vec![monitor("A", BASIC)]);
+        let paced = Paced::new(mock.clone(), 0);
+        let fail = paced.fail.clone();
+        let (c, _) = start(paced);
+        fail.store(true, Ordering::SeqCst);
+        c.set_percent("A", Feature::Brightness, 10, 0);
+        assert!(c.wait_idle(WAIT));
+        c.refresh(Refresh::Poll);
+        assert!(c.wait_idle(WAIT));
+        assert_eq!(mock.value("A", Feature::Brightness), Some(60));
+        // The monitor is awake again.
+        fail.store(false, Ordering::SeqCst);
+        c.refresh(Refresh::Poll);
+        assert!(c.wait_idle(WAIT));
+        assert_eq!(mock.value("A", Feature::Brightness), Some(10));
+        assert_eq!(c.snapshot()[0].error, None);
+        // Done: nothing is left to repeat.
+        c.set_percent("A", Feature::Brightness, 70, 0);
+        assert!(c.wait_idle(WAIT));
+        c.refresh(Refresh::Poll);
+        assert!(c.wait_idle(WAIT));
+        assert_eq!(mock.value("A", Feature::Brightness), Some(70));
         c.stop();
     }
 

@@ -44,6 +44,12 @@ pub struct Confirm {
 pub struct DisplayPage {
     edits: HashMap<String, Edit>,
     confirm: Option<Confirm>,
+    /// A display to put back as soon as the engine tells what it was before
+    /// (reverted while the change was still being made).
+    revert_when_known: Option<String>,
+    /// A revert was sent and is not answered yet: its answer must not be
+    /// taken for that of a new change.
+    reverting: bool,
     selected: Option<usize>,
 }
 
@@ -168,6 +174,7 @@ impl DisplayPage {
         if let Some(c) = self.confirm.take() {
             match c.before {
                 Some(before) if !before.is_empty() => {
+                    self.reverting = true;
                     core.send(crate::engine::Cmd::ApplyDisplay {
                         device: c.device,
                         change: before,
@@ -177,18 +184,86 @@ impl DisplayPage {
                         false,
                     );
                 }
-                _ => core.toast(
-                    "Windows did not report the previous settings, so nothing was reverted",
-                    true,
-                ),
+                Some(_) => {}
+                None => {
+                    // Still being changed: undone when the answer arrives.
+                    self.revert_when_known = Some(c.device);
+                    core.toast(
+                        format!("{why}: going back to the previous display settings"),
+                        false,
+                    );
+                }
             }
         }
+    }
+
+    /// Takes the engine's answer to a change (or to undoing one).
+    fn answer(&mut self, core: &mut Core, device: String, result: Result<DisplayChange, String>) {
+        if self.reverting {
+            self.reverting = false;
+            if let Err(e) = result {
+                core.toast(format!("Could not change the display back: {e}"), true);
+            }
+            return;
+        }
+        if self.revert_when_known.as_deref() == Some(device.as_str()) {
+            self.revert_when_known = None;
+            match result {
+                Ok(before) if !before.is_empty() => {
+                    self.reverting = true;
+                    core.send(crate::engine::Cmd::ApplyDisplay {
+                        device,
+                        change: before,
+                    });
+                }
+                Ok(_) => {}
+                Err(e) => core.toast(format!("Could not change the display: {e}"), true),
+            }
+            return;
+        }
+        match (&mut self.confirm, result) {
+            (Some(c), Ok(before)) if c.device == device && c.before.is_none() => {
+                c.before = Some(before);
+            }
+            (confirm, Err(e)) => {
+                if confirm.as_ref().is_some_and(|c| c.device == device) {
+                    *confirm = None;
+                }
+                core.toast(format!("Could not change the display: {e}"), true);
+            }
+            _ => {}
+        }
+    }
+
+    /// Takes the answer from the shared state, if there is one.
+    fn poll_answer(&mut self, core: &mut Core) {
+        let answer = core
+            .shared
+            .live
+            .lock()
+            .ok()
+            .and_then(|mut l| l.display_result.take());
+        if let Some((device, result)) = answer {
+            self.answer(core, device, result);
+        }
+    }
+
+    /// No new change while one is waiting to be kept, or being undone.
+    fn busy(&self) -> bool {
+        self.confirm.is_some() || self.reverting || self.revert_when_known.is_some()
     }
 
     /// Never leave a change unconfirmed when the window closes.
     pub fn revert_on_exit(&mut self, core: &mut Core) {
         if self.confirm.is_some() {
             self.revert(core, "Closed before confirming");
+        }
+        // Closed while Windows was still changing the display: wait for what
+        // it was before, else the change would stay without being confirmed.
+        let start = std::time::Instant::now();
+        while self.revert_when_known.is_some() && start.elapsed().as_secs() < 10 {
+            self.poll_answer(core);
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
 }
@@ -263,25 +338,7 @@ impl App {
     /// The countdown dialog, and answers from the engine.
     pub(super) fn display_confirm_ui(&mut self, ctx: &egui::Context) {
         // The engine's answer to the last change.
-        if let Some((device, result)) = self.core.live.display_result.clone() {
-            if let Ok(mut live) = self.core.shared.live.lock() {
-                live.display_result = None;
-            }
-            match (&mut self.display.confirm, result) {
-                (Some(c), Ok(before)) if c.device == device && c.before.is_none() => {
-                    c.before = Some(before)
-                }
-                (Some(c), Err(e)) if c.device == device => {
-                    self.display.confirm = None;
-                    self.core
-                        .toast(format!("Could not change the display: {e}"), true);
-                }
-                (None, Err(e)) => self
-                    .core
-                    .toast(format!("Could not change the display: {e}"), true),
-                _ => {}
-            }
-        }
+        self.display.poll_answer(&mut self.core);
         let Some(confirm) = &mut self.display.confirm else {
             return;
         };
@@ -561,7 +618,7 @@ fn display_card(
         page.edits.insert(d.device.clone(), edit);
     }
     let changed = edit != current;
-    let confirm_open = page.confirm.is_some();
+    let confirm_open = page.busy();
     ui.add_space(2.0);
     widgets::button_row(ui, |ui| {
         if widgets::primary_button(ui, "Apply", changed && !confirm_open)
@@ -601,6 +658,44 @@ mod tests {
         assert_eq!(seconds_left(1000, 15, 15_999), 1);
         assert_eq!(seconds_left(1000, 15, 16_000), 0);
         assert_eq!(seconds_left(1000, 15, 99_000), 0);
+    }
+
+    /// Reverting, or closing the window, before Windows has answered must
+    /// still undo the change.
+    #[test]
+    fn a_change_reverted_before_the_answer_is_undone() {
+        use crate::engine::{Engine, EngineOptions};
+        for close in [false, true] {
+            let displays = crate::mock::MockDisplays::new(crate::demo::displays());
+            let shared = crate::demo::shared();
+            let engine = Engine::start(
+                shared.clone(),
+                Box::new(crate::demo::backend()),
+                Box::new(displays.clone()),
+                EngineOptions { system: false },
+            );
+            let mut core = Core::new(shared, Some(engine.control()));
+            let mut page = DisplayPage::default();
+            let d = crate::demo::displays().remove(1);
+            let mut edit = Edit::of(&d);
+            edit.refresh = 60;
+            assert_ne!(d.current.refresh, 60);
+            page.start(&mut core, &d, change_for(&d, &edit));
+            if close {
+                page.revert_on_exit(&mut core);
+            } else {
+                page.revert(&mut core, "Reverted");
+                let start = std::time::Instant::now();
+                while page.busy() && start.elapsed().as_secs() < 5 {
+                    page.poll_answer(&mut core);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                assert!(!page.busy());
+            }
+            engine.stop();
+            assert_eq!(displays.applied.lock().unwrap().len(), 2, "close: {close}");
+            assert_eq!(displays.state.lock().unwrap()[1].current, d.current);
+        }
     }
 
     #[test]

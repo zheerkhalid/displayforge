@@ -393,7 +393,12 @@ impl Backend for WinBackend {
                 max: 100,
             });
         }
-        self.read_vcp(key, feature.vcp())
+        let mut level = self.read_vcp(key, feature.vcp())?;
+        if !feature.continuous() {
+            // Codes are one byte; some monitors put other data in the high byte.
+            level.value &= 0xff;
+        }
+        Ok(level)
     }
 
     fn set(&mut self, key: &str, feature: Feature, value: u32) -> Result<(), HwError> {

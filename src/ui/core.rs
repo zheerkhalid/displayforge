@@ -46,6 +46,15 @@ pub struct Core {
     pub forced_light: bool,
 }
 
+/// Whether a message from the engine is about something that went wrong
+/// (shown longer and in red).
+fn is_problem(notice: &str) -> bool {
+    let n = notice.to_lowercase();
+    ["could not", "failed", "there is no"]
+        .iter()
+        .any(|w| n.contains(w))
+}
+
 impl Core {
     pub fn new(shared: Arc<Shared>, control: Option<Arc<dyn Control>>) -> Self {
         let settings = shared.settings();
@@ -70,7 +79,7 @@ impl Core {
             if let Ok(mut live) = self.shared.live.lock() {
                 live.notice = None;
             }
-            let error = notice.starts_with("Could not") || notice.contains("failed");
+            let error = is_problem(&notice);
             self.toast(notice, error);
         }
         let current = self.shared.settings();
@@ -287,5 +296,23 @@ impl Core {
 
     pub fn tz(&self) -> &dyn crate::timeutil::Tz {
         self.shared.tz.as_ref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn problems_from_the_engine_look_like_problems() {
+        for text in [
+            "The settings could not be saved: access denied",
+            "These shortcuts could not be registered (another program may use them): Ctrl+Alt+1",
+            "There is no preset called \"Day\".",
+            "Could not change the display",
+        ] {
+            assert!(is_problem(text), "{text}");
+        }
+        assert!(!is_problem("Following the schedule again"));
     }
 }

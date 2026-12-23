@@ -6,7 +6,9 @@ use super::core::Core;
 use super::theme::{kelvin_color, pal, semibold, Icon};
 use super::widgets;
 use crate::model::Feature;
-use crate::settings::{Preset, Settings, ThemeChoice, KELVIN_MIN, KELVIN_NEUTRAL};
+use crate::settings::{
+    HotAction, Hotkey, Preset, Settings, ThemeChoice, BEFORE_IMPORT, KELVIN_MIN, KELVIN_NEUTRAL,
+};
 use eframe::egui::{self, vec2, RichText, Sense, Ui};
 use std::collections::BTreeMap;
 
@@ -18,6 +20,27 @@ pub struct SettingsPage {
     recording: Option<usize>,
     /// The last problem with a recorded hotkey, by row.
     hotkey_error: Option<(usize, String)>,
+    /// The preset name being typed: (row, text). It takes effect when done,
+    /// so hotkeys and schedule points can follow the new name.
+    renaming: Option<(usize, String)>,
+}
+
+impl SettingsPage {
+    /// Applies the preset name being typed, if any (the field lost the
+    /// keyboard, another page was opened or the window closes).
+    pub fn finish_rename(&mut self, core: &mut Core) {
+        let Some((i, name)) = self.renaming.take() else {
+            return;
+        };
+        let same = core
+            .settings
+            .presets
+            .get(i)
+            .is_none_or(|p| p.name == name.trim());
+        if !same && !core.settings.rename_preset(i, &name) {
+            core.toast("Could not rename it: each preset needs its own name", true);
+        }
+    }
 }
 
 /// The name `hotkey::parse` expects for a key, or `None` for keys that
@@ -129,7 +152,7 @@ impl App {
                             let page = &mut self.settings_page;
                             widgets::card(ui, |ui| general_card(ui, core, page));
                             widgets::card(ui, |ui| brightness_card(ui, core));
-                            widgets::card(ui, |ui| presets_card(ui, core));
+                            widgets::card(ui, |ui| presets_card(ui, core, page));
                         },
                     );
                     ui.allocate_ui_with_layout(
@@ -302,7 +325,7 @@ fn brightness_card(ui: &mut Ui, core: &mut Core) {
     });
 }
 
-fn presets_card(ui: &mut Ui, core: &mut Core) {
+fn presets_card(ui: &mut Ui, core: &mut Core, page: &mut SettingsPage) {
     let p = pal(ui);
     let mut add = false;
     widgets::split_row(
@@ -321,16 +344,26 @@ fn presets_card(ui: &mut Ui, core: &mut Core) {
     );
     let min = core.settings.min_brightness();
     let mut remove = None;
+    let mut renamed = false;
     let n = core.settings.presets.len();
     for (i, pr) in core.settings.presets.iter_mut().enumerate() {
         ui.push_id(("preset", i), |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                ui.add(
-                    egui::TextEdit::singleline(&mut pr.name)
+                let mut name = match &page.renaming {
+                    Some((row, text)) if *row == i => text.clone(),
+                    _ => pr.name.clone(),
+                };
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut name)
                         .desired_width(92.0)
                         .font(semibold(14.0)),
                 );
+                if r.has_focus() {
+                    page.renaming = Some((i, name));
+                } else if page.renaming.as_ref().is_some_and(|(row, _)| *row == i) {
+                    renamed = true;
+                }
                 ui.add(
                     egui::DragValue::new(&mut pr.brightness)
                         .range(min..=100)
@@ -372,9 +405,16 @@ fn presets_card(ui: &mut Ui, core: &mut Core) {
             });
         });
     }
+    if renamed {
+        page.finish_rename(core);
+    }
     if let Some(i) = remove {
-        let gone = core.settings.presets.remove(i);
-        core.toast(format!("Removed the preset {}", gone.name), false);
+        page.renaming = None;
+        page.recording = None;
+        page.hotkey_error = None;
+        if let Some(gone) = core.settings.remove_preset(i) {
+            core.toast(format!("Removed the preset {}", gone.name), false);
+        }
     }
     if add {
         let mut k = core.settings.presets.len() + 1;
@@ -410,9 +450,93 @@ fn presets_card(ui: &mut Ui, core: &mut Core) {
     }
 }
 
+/// What a hotkey can be added for: presets that have none yet, and every
+/// input of the monitors that can switch theirs.
+fn hotkey_options(core: &Core) -> Vec<HotAction> {
+    let mut list: Vec<HotAction> = core
+        .settings
+        .presets
+        .iter()
+        .map(|p| HotAction::Preset(p.name.clone()))
+        .collect();
+    for m in &core.live.monitors {
+        if !m.monitor.supports(Feature::InputSource) {
+            continue;
+        }
+        let codes = m
+            .monitor
+            .caps
+            .as_ref()
+            .map(|c| c.values(Feature::InputSource.vcp()).to_vec())
+            .unwrap_or_default();
+        list.extend(codes.into_iter().map(|code| HotAction::Input {
+            monitor: m.monitor.key.clone(),
+            name: core.monitor_name(m),
+            code,
+        }));
+    }
+    list.retain(|a| {
+        !core.settings.hotkeys.iter().any(|h| match (&h.action, a) {
+            (HotAction::Preset(x), HotAction::Preset(y)) => x.eq_ignore_ascii_case(y),
+            (
+                HotAction::Input {
+                    monitor: m1,
+                    code: c1,
+                    ..
+                },
+                HotAction::Input {
+                    monitor: m2,
+                    code: c2,
+                    ..
+                },
+            ) => m1 == m2 && c1 == c2,
+            _ => false,
+        })
+    });
+    list
+}
+
 fn hotkeys_card(ui: &mut Ui, core: &mut Core, page: &mut SettingsPage) {
     let p = pal(ui);
-    widgets::section_icon(ui, Icon::KEYBOARD, "Hotkeys");
+    let options = hotkey_options(core);
+    let mut add = None;
+    widgets::split_row(
+        ui,
+        30.0,
+        |ui| widgets::section_icon(ui, Icon::KEYBOARD, "Hotkeys"),
+        |ui| {
+            let text = RichText::new(Icon::ADD.with("Add"))
+                .font(semibold(13.0))
+                .color(p.text);
+            ui.add_enabled_ui(!options.is_empty(), |ui| {
+                ui.menu_button(text, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(320.0)
+                        .show(ui, |ui| {
+                            for action in &options {
+                                if ui.button(action.label()).clicked() {
+                                    add = Some(action.clone());
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                })
+                .response
+                .on_hover_text("A hotkey for another preset, or to switch a monitor's input");
+            });
+        },
+    );
+    if let Some(action) = add {
+        core.settings.hotkeys.push(Hotkey {
+            action,
+            keys: String::new(),
+            enabled: false,
+        });
+        // Straight on to choosing the keys.
+        page.recording = Some(core.settings.hotkeys.len() - 1);
+        page.hotkey_error = None;
+    }
+    let mut remove = None;
     widgets::hint(
         ui,
         "Work everywhere in Windows. Click a key combination, then press the new one (Esc cancels, Delete clears).",
@@ -481,6 +605,11 @@ fn hotkeys_card(ui: &mut Ui, core: &mut Core, page: &mut SettingsPage) {
                 ui.label(RichText::new(label).color(if h.enabled { p.text } else { p.muted }));
             },
             |ui| {
+                if h.action.removable()
+                    && widgets::icon_button(ui, Icon::DELETE, "Remove this hotkey").clicked()
+                {
+                    remove = Some(i);
+                }
                 let text = if recording {
                     "Press the keys…".to_string()
                 } else if h.keys.is_empty() {
@@ -519,6 +648,11 @@ fn hotkeys_card(ui: &mut Ui, core: &mut Core, page: &mut SettingsPage) {
                 ui.label(RichText::new(msg).size(12.5).color(p.danger));
             }
         }
+    }
+    if let Some(i) = remove {
+        core.settings.hotkeys.remove(i);
+        page.recording = None;
+        page.hotkey_error = None;
     }
     // Two enabled hotkeys with the same keys.
     let mut seen: Vec<String> = Vec::new();
@@ -594,11 +728,24 @@ fn file_card(ui: &mut Ui, core: &mut Core) {
         if let Some(path) = file {
             match std::fs::read_to_string(&path)
                 .map_err(|e| e.to_string())
-                .and_then(|t| Settings::from_json(&t))
+                .and_then(|t| Settings::from_export(&t))
             {
                 Ok(s) => {
+                    // The settings replaced are kept, in case it was the wrong file.
+                    let kept = std::fs::write(
+                        core.shared.dir.join(BEFORE_IMPORT),
+                        core.settings.to_json(),
+                    )
+                    .is_ok();
                     core.settings = s;
-                    core.toast("Settings imported", false);
+                    core.toast(
+                        if kept {
+                            format!("Settings imported. The previous ones are in {BEFORE_IMPORT}")
+                        } else {
+                            "Settings imported".to_string()
+                        },
+                        false,
+                    );
                 }
                 Err(e) => core.toast(
                     format!("That file could not be read as settings: {e}"),
@@ -668,6 +815,30 @@ mod tests {
         assert_eq!(key_name(egui::Key::Escape), None);
         assert_eq!(combo_text(true, true, false, "Up"), "Ctrl+Alt+Up");
         assert_eq!(combo_text(false, false, true, "F5"), "Shift+F5");
+    }
+
+    #[test]
+    fn hotkeys_can_be_added_for_presets_and_inputs() {
+        let mut core = Core::new(crate::demo::shared(), None);
+        core.settings.hotkeys = crate::settings::default_hotkeys();
+        let options = hotkey_options(&core);
+        assert!(options.contains(&HotAction::Preset("Reading".into())));
+        assert!(!options.contains(&HotAction::Preset("Day".into())));
+        let hdmi = options
+            .iter()
+            .find(|a| matches!(a, HotAction::Input { code: 0x11, .. }))
+            .cloned()
+            .unwrap();
+        assert!(hdmi.label().ends_with("HDMI 1"), "{}", hdmi.label());
+        core.settings.hotkeys.push(Hotkey {
+            action: hdmi.clone(),
+            keys: "Ctrl+Alt+F1".into(),
+            enabled: true,
+        });
+        assert!(!hotkey_options(&core).contains(&hdmi));
+        // Kept in the settings file.
+        let back = Settings::from_json(&core.settings.to_json()).unwrap();
+        assert_eq!(back.hotkeys, core.settings.hotkeys);
     }
 
     #[test]

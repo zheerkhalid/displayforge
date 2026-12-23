@@ -22,7 +22,7 @@ DisplayForge changes the brightness, contrast, volume and input of external moni
   <img alt="Setup and portable" src="https://img.shields.io/badge/setup%20%2B%20portable-no%20runtimes-10C98F?style=flat-square" />
   <img alt="No admin" src="https://img.shields.io/badge/admin-not%20needed-10C98F?style=flat-square" />
   <img alt="No telemetry" src="https://img.shields.io/badge/telemetry-none-10C98F?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-133%20passing-10C98F?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-150%20passing-10C98F?style=flat-square" />
   <img alt="Made by Zheer Khalid" src="https://img.shields.io/badge/made%20by-Zheer%20Khalid-FF5A4E?style=flat-square" />
 </p>
 
@@ -40,7 +40,7 @@ DisplayForge changes the brightness, contrast, volume and input of external moni
 ---
 
 > [!NOTE]
-> **First release.** On a real PC it has been run against one laptop with a built-in screen: the screen was found and its brightness read through Windows; nothing was changed on it. External monitors over DDC/CI, night light and dimming (gamma ramp and overlay), the tray panel, hotkeys and changes to resolution, refresh rate, orientation and the main display have so far been tested only against simulated monitors (`--selftest` and 133 unit tests), not on real hardware. Reports from people with DDC/CI monitors are welcome.
+> **First release.** On a real PC it has been run against one laptop with a built-in screen: the screen was found and its brightness read through Windows; nothing was changed on it. External monitors over DDC/CI, night light and dimming (gamma ramp and overlay), the tray panel, hotkeys and changes to resolution, refresh rate, orientation and the main display have so far been tested only against simulated monitors (`--selftest` and 150 unit tests), not on real hardware. Reports from people with DDC/CI monitors are welcome.
 
 ## ✨ Features
 
@@ -53,6 +53,7 @@ DisplayForge changes the brightness, contrast, volume and input of external moni
 - **Link all**: move every screen together
 - Quick presets: **Day**, **Evening**, **Night**, **Reading**, and your own
 - Scroll the mouse wheel over the tray icon to change brightness
+- Notices brightness changed with the laptop's keys or the monitor's buttons and goes on from there
 - Smooth fades, paced so slow monitors are not flooded
 - Calibrate each monitor (its own 0 and 100), so different screens look alike
 
@@ -83,7 +84,7 @@ DisplayForge changes the brightness, contrast, volume and input of external moni
 - Sunrise and sunset are computed on your PC from a city in the built-in list or typed coordinates
 - **Per-app profiles**: when a chosen app is in front (or full screen), apply its brightness, contrast and colour temperature; restore afterwards
 - Dim when you are away; wake on the first key or mouse move
-- Global hotkeys: brightness up/down, presets, night light, turn screens off
+- Global hotkeys: brightness up/down, any preset, night light, turn screens off, and **switch a monitor to another input** (for one screen shared by two PCs)
 
 </td>
 </tr>
@@ -162,7 +163,7 @@ Good to know:
 | Command | What it does |
 |---|---|
 | `DisplayForge.exe --list` | List monitors, how each is controlled and its current values |
-| `DisplayForge.exe --brightness 40` | Set every monitor to 40 % |
+| `DisplayForge.exe --brightness 40` | Set every linked monitor to 40 % (all are linked unless you change it) |
 | `DisplayForge.exe --brightness 40 --monitor 2` | Set only monitor 2 |
 | `DisplayForge.exe --preset Night` | Apply a preset |
 | `DisplayForge.exe --background` | Start in the notification area only |

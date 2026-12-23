@@ -8,6 +8,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const FILE: &str = "settings.json";
+/// A copy of the last file that could be read, made at every start.
+pub const BACKUP: &str = "settings.backup.json";
+/// Where a file that cannot be read is put aside.
+pub const DAMAGED: &str = "settings.damaged.json";
+/// The settings replaced by an import.
+pub const BEFORE_IMPORT: &str = "settings.before-import.json";
 
 /// Lowest value of the brightness scale when dimming below zero is on: -50
 /// means "hardware at its minimum, then 50 % darker in software".
@@ -267,6 +273,13 @@ pub enum HotAction {
     /// Turns all screens off (they wake on input).
     ScreensOff,
     OpenFlyout,
+    /// Switches a monitor to one of its inputs.
+    Input {
+        monitor: MonitorKey,
+        /// The monitor's name when the hotkey was made, for the label.
+        name: String,
+        code: u16,
+    },
 }
 
 impl HotAction {
@@ -278,7 +291,15 @@ impl HotAction {
             HotAction::ToggleNightLight => "Night light on/off".into(),
             HotAction::ScreensOff => "Turn screens off".into(),
             HotAction::OpenFlyout => "Show the quick panel".into(),
+            HotAction::Input { name, code, .. } => {
+                format!("{name}: {}", crate::model::input_name(*code))
+            }
         }
+    }
+
+    /// Hotkeys the user adds and removes; the others are always listed.
+    pub fn removable(&self) -> bool {
+        matches!(self, HotAction::Preset(_) | HotAction::Input { .. })
     }
 }
 
@@ -368,16 +389,59 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load(dir: &Path) -> Settings {
-        std::fs::read_to_string(dir.join(FILE))
-            .ok()
-            .and_then(|text| Settings::from_json(&text).ok())
+        Settings::read(&dir.join(FILE))
+            .or_else(|_| Settings::read(&dir.join(BACKUP)))
             .unwrap_or_default()
+    }
+
+    fn read(path: &Path) -> Result<Settings, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        Settings::from_json(&text)
+    }
+
+    /// Loads the settings at start. A file that cannot be read is put aside
+    /// instead of being overwritten by the next save, and the last good copy
+    /// is used. Returns a message when that happened.
+    pub fn load_checked(dir: &Path) -> (Settings, Option<String>) {
+        let file = dir.join(FILE);
+        let backup = dir.join(BACKUP);
+        if !file.exists() {
+            // A first start (or a file deleted on purpose).
+            return (Settings::default(), None);
+        }
+        match Settings::read(&file) {
+            Ok(s) => {
+                let _ = std::fs::copy(&file, &backup);
+                (s, None)
+            }
+            Err(e) => {
+                let kept = std::fs::copy(&file, dir.join(DAMAGED)).is_ok();
+                let (s, used) = match Settings::read(&backup) {
+                    Ok(s) => (s, "The last good copy is used."),
+                    Err(_) => (Settings::default(), "Standard settings are used."),
+                };
+                let kept = if kept {
+                    format!(" The damaged file was kept as {DAMAGED}.")
+                } else {
+                    String::new()
+                };
+                let note = format!("The settings file could not be read ({e}). {used}{kept}");
+                (s, Some(note))
+            }
+        }
     }
 
     pub fn save(&self, dir: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
         let tmp = dir.join("settings.json.tmp");
-        std::fs::write(&tmp, self.to_json())?;
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(self.to_json().as_bytes())?;
+            // On the disk before it replaces the old file, so that a power cut
+            // cannot leave an empty one.
+            f.sync_all()?;
+        }
         std::fs::rename(&tmp, dir.join(FILE))
     }
 
@@ -387,9 +451,83 @@ impl Settings {
 
     /// Parses settings (also used for import) and repairs out-of-range values.
     pub fn from_json(text: &str) -> Result<Settings, String> {
+        let text = text.trim_start_matches('\u{feff}');
         let mut s: Settings = serde_json::from_str(text).map_err(|e| e.to_string())?;
         s.sanitize();
         Ok(s)
+    }
+
+    /// Like [`Settings::from_json`], but refuses JSON that is something else:
+    /// every field has a default, so any object would pass as "all standard".
+    pub fn from_export(text: &str) -> Result<Settings, String> {
+        let s = Settings::from_json(text)?;
+        let value: serde_json::Value =
+            serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
+        if ["presets", "schedule", "hotkeys", "monitors"]
+            .iter()
+            .any(|k| value.get(k).is_some())
+        {
+            Ok(s)
+        } else {
+            Err("it holds no DisplayForge settings".into())
+        }
+    }
+
+    /// Renames a preset together with the hotkeys and schedule points that
+    /// use it. False when the name is empty or taken.
+    pub fn rename_preset(&mut self, index: usize, name: &str) -> bool {
+        let name = name.trim();
+        let taken = self
+            .presets
+            .iter()
+            .enumerate()
+            .any(|(i, p)| i != index && p.name.eq_ignore_ascii_case(name));
+        if name.is_empty() || taken {
+            return false;
+        }
+        let Some(p) = self.presets.get_mut(index) else {
+            return false;
+        };
+        let old = std::mem::replace(&mut p.name, name.to_string());
+        for h in &mut self.hotkeys {
+            if let HotAction::Preset(n) = &mut h.action {
+                if n.eq_ignore_ascii_case(&old) {
+                    *n = name.to_string();
+                }
+            }
+        }
+        for point in &mut self.schedule.points {
+            if let Some(n) = &mut point.preset {
+                if n.eq_ignore_ascii_case(&old) {
+                    *n = name.to_string();
+                }
+            }
+        }
+        true
+    }
+
+    /// Removes a preset. Its hotkeys go too; schedule points that used it
+    /// keep its values as their own.
+    pub fn remove_preset(&mut self, index: usize) -> Option<Preset> {
+        if index >= self.presets.len() {
+            return None;
+        }
+        let gone = self.presets.remove(index);
+        self.hotkeys.retain(
+            |h| !matches!(&h.action, HotAction::Preset(n) if n.eq_ignore_ascii_case(&gone.name)),
+        );
+        for point in &mut self.schedule.points {
+            if point
+                .preset
+                .as_ref()
+                .is_some_and(|n| n.eq_ignore_ascii_case(&gone.name))
+            {
+                point.preset = None;
+                point.brightness = Some(gone.brightness);
+                point.kelvin = Some(gone.kelvin.unwrap_or(KELVIN_NEUTRAL));
+            }
+        }
+        Some(gone)
     }
 
     pub fn sanitize(&mut self) {
@@ -471,6 +609,69 @@ mod tests {
         assert_eq!(back.prefs("ABC").rename, "Left");
         assert_eq!(back.prefs("missing"), MonitorPrefs::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_file_is_kept_and_the_last_good_copy_used() {
+        let dir = std::env::temp_dir().join(format!("displayforge-damaged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(Settings::load_checked(&dir), (Settings::default(), None));
+        let mut s = Settings::default();
+        s.kelvin = 3300;
+        s.save(&dir).unwrap();
+        assert_eq!(Settings::load_checked(&dir).0.kelvin, 3300);
+        // Cut short, as after a power cut or a full disk.
+        let text = s.to_json();
+        std::fs::write(dir.join(FILE), &text[..text.len() / 2]).unwrap();
+        let (back, note) = Settings::load_checked(&dir);
+        assert_eq!(back.kelvin, 3300);
+        assert!(note.unwrap().contains(DAMAGED));
+        assert_eq!(
+            std::fs::read_to_string(dir.join(DAMAGED)).unwrap(),
+            text[..text.len() / 2]
+        );
+        // Saving afterwards leaves the damaged file where it is.
+        back.save(&dir).unwrap();
+        assert!(dir.join(DAMAGED).exists());
+        assert_eq!(Settings::load_checked(&dir).1, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn importing_refuses_other_json_files() {
+        let s = Settings::default();
+        assert_eq!(Settings::from_export(&s.to_json()), Ok(s.clone()));
+        assert_eq!(
+            Settings::from_export(&format!("\u{feff}{}", s.to_json())),
+            Ok(s)
+        );
+        assert!(Settings::from_export("{}").is_err());
+        assert!(Settings::from_export(r#"{"name": "some-package", "version": "1.0"}"#).is_err());
+    }
+
+    #[test]
+    fn renaming_and_removing_a_preset_updates_what_uses_it() {
+        let mut s = Settings::default();
+        s.schedule.points[0].preset = Some("Day".into());
+        s.schedule.points[1].preset = Some("Night".into());
+        assert!(!s.rename_preset(0, "night"), "taken");
+        assert!(!s.rename_preset(0, "  "));
+        assert!(s.rename_preset(0, " Work "));
+        assert_eq!(s.schedule.points[0].preset.as_deref(), Some("Work"));
+        assert!(s
+            .hotkeys
+            .iter()
+            .any(|h| h.action == HotAction::Preset("Work".into())));
+        assert!(s.rename_preset(0, "work"), "only the case changed");
+        let night = s.presets.iter().position(|p| p.name == "Night").unwrap();
+        s.remove_preset(night);
+        assert_eq!(s.schedule.points[1].preset, None);
+        assert_eq!(s.schedule.points[1].brightness, Some(25));
+        assert_eq!(s.schedule.points[1].kelvin, Some(3200));
+        assert!(!s
+            .hotkeys
+            .iter()
+            .any(|h| h.action == HotAction::Preset("Night".into())));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "displayforge"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2021"
 description = "Monitor control for Windows: brightness, contrast and more for external monitors (DDC/CI) and laptop screens, night light, schedules and per-app profiles"
 authors = ["Zheer Khalid (https://zheer.dev)"]

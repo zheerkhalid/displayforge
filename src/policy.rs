@@ -4,7 +4,7 @@
 //! time. Driven by `service.rs` (real PC) or directly (demo, tests, self-test).
 
 use crate::color;
-use crate::control::Controller;
+use crate::control::{Controller, Refresh};
 use crate::engine::{Cmd, LiveState, MonitorView, ScheduleStatus, Shared};
 use crate::model::{
     calibrate, uncalibrate, Backend, Connection, DisplayConfig, DisplayState, Feature, Monitor,
@@ -16,7 +16,7 @@ use crate::settings::{AppProfile, DimMethod, Settings, KELVIN_NEUTRAL, MIN_BELOW
 use crate::timeutil;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// What the outside world looks like at a tick.
 #[derive(Clone, Debug, Default)]
@@ -45,6 +45,18 @@ pub fn software_factor(value: i32) -> f32 {
     0.25 + 0.75 * (v - MIN_BELOW_ZERO as f32) / span
 }
 
+/// Changes made by hand while an app profile is active: they win over the
+/// profile until it ends, so the slider and the hotkeys always do something.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct OverProfile {
+    brightness: BTreeMap<MonitorKey, i32>,
+    /// Night light was switched or its colour changed.
+    colour: bool,
+}
+
+/// What to put back before Windows shuts down: (monitor, feature, percent).
+pub type Restore = Vec<(MonitorKey, Feature, u32)>;
+
 pub struct Core {
     pub shared: Arc<Shared>,
     pub controller: Arc<Controller>,
@@ -60,6 +72,13 @@ pub struct Core {
     sched_status: ScheduleStatus,
     pub profile: Option<(usize, AppProfile)>,
     profile_monitor: Option<MonitorKey>,
+    over_profile: OverProfile,
+    /// Kept up to date while something temporary (a profile, idle dimming)
+    /// is on the screens; read by the service when the session ends.
+    pub restore: Arc<Mutex<Restore>>,
+    /// Command-line use: only the monitors' own settings, no gamma ramps
+    /// (they would be gone again when the command ends).
+    pub hardware_only: bool,
     saved_contrast: BTreeMap<MonitorKey, u32>,
     pub idle: bool,
     front: Option<Foreground>,
@@ -76,6 +95,12 @@ pub struct Core {
     /// Set by the controller when its snapshot changed.
     pub changed: Arc<AtomicBool>,
     monitor_count: usize,
+    /// The last [`crate::control::MonitorSnapshot::outside`] seen per monitor.
+    outside_seen: BTreeMap<MonitorKey, u32>,
+    /// Brightness requests sent per monitor.
+    sent: BTreeMap<MonitorKey, u32>,
+    /// Night light or its colour changed and is not saved yet.
+    unsaved: bool,
 }
 
 impl Core {
@@ -111,6 +136,9 @@ impl Core {
             sched_status: ScheduleStatus::default(),
             profile: None,
             profile_monitor: None,
+            over_profile: OverProfile::default(),
+            restore: Arc::new(Mutex::new(Vec::new())),
+            hardware_only: false,
             saved_contrast: BTreeMap::new(),
             idle: false,
             front: None,
@@ -124,6 +152,9 @@ impl Core {
             pending_notice: None,
             changed,
             monitor_count: 0,
+            outside_seen: BTreeMap::new(),
+            sent: BTreeMap::new(),
+            unsaved: false,
         }
     }
 
@@ -167,11 +198,24 @@ impl Core {
         }
         for s in snaps {
             let key = s.monitor.key.clone();
+            let level = s.levels.get(&Feature::Brightness).copied();
+            let seen = self.outside_seen.insert(key.clone(), s.outside);
             if self.base.contains_key(&key) {
+                // Not when a newer value of ours is still on its way.
+                let current = s.handled == self.sent.get(&key).copied().unwrap_or(0);
+                if current && seen.is_some_and(|n| n != s.outside) {
+                    if let Some(l) = level {
+                        self.changed_outside(&key, l.percent());
+                    }
+                }
+                continue;
+            }
+            if s.monitor.supports(Feature::Brightness) && level.is_none() {
+                // It has not told its brightness yet (still waking up). Guessing
+                // would jump to full brightness; the controller asks again.
                 continue;
             }
             let prefs = self.settings.prefs(&key);
-            let level = s.levels.get(&Feature::Brightness).copied();
             let base = match (s.monitor.supports(Feature::Brightness), level) {
                 (true, Some(l)) => uncalibrate(l.percent(), prefs.min, prefs.max) as i32,
                 _ => shown
@@ -191,6 +235,27 @@ impl Core {
                     alpha: 0,
                 },
             );
+        }
+    }
+
+    /// Brightness was changed with the laptop's keys, the monitor's buttons
+    /// or another program: go on from there instead of the old value.
+    fn changed_outside(&mut self, key: &str, percent: u32) {
+        let prefs = self.settings.prefs(key);
+        let scheduled = self.settings.schedule.enabled && self.following && prefs.linked;
+        let overlaid = self.idle
+            || self
+                .profile_applies(key)
+                .is_some_and(|p| p.brightness.is_some());
+        if scheduled || overlaid {
+            // Something else decides what this screen shows.
+            return;
+        }
+        let value = uncalibrate(percent, prefs.min, prefs.max) as i32;
+        self.base.insert(key.to_string(), value);
+        if let Some(a) = self.applied.get_mut(key) {
+            // As if we had sent it, so nothing is written back.
+            a.hw = Some(calibrate(value as u32, prefs.min, prefs.max));
         }
     }
 
@@ -226,13 +291,48 @@ impl Core {
         let idle = self.idle.then_some(self.settings.idle.brightness);
         let value = profiles::effective_brightness(&Layers {
             base,
-            profile: profile.and_then(|p| p.brightness),
+            profile: self.profile_brightness(key),
             idle,
         })
         .clamp(self.settings.min_brightness(), 100);
         let (night_on, kelvin) = self.night();
-        let kelvin = profiles::effective_kelvin(night_on, kelvin, profile.and_then(|p| p.kelvin));
+        let profile_kelvin = profile
+            .and_then(|p| p.kelvin)
+            .filter(|_| !self.over_profile.colour);
+        let kelvin = profiles::effective_kelvin(night_on, kelvin, profile_kelvin);
         (value, kelvin)
+    }
+
+    /// The brightness an active profile asks for on this monitor, or what the
+    /// user changed it to since the profile began.
+    fn profile_brightness(&self, key: &str) -> Option<i32> {
+        let wanted = self.profile_applies(key)?.brightness?;
+        Some(
+            self.over_profile
+                .brightness
+                .get(key)
+                .copied()
+                .unwrap_or(wanted)
+                .clamp(self.settings.min_brightness(), 100),
+        )
+    }
+
+    /// The brightness a slider shows and a step starts from: what the screen
+    /// has now, leaving idle dimming aside.
+    fn shown_brightness(&self, key: &str) -> i32 {
+        self.profile_brightness(key)
+            .unwrap_or_else(|| self.base.get(key).copied().unwrap_or(100))
+    }
+
+    /// A brightness chosen by hand: for the running profile's screens it
+    /// lasts until the profile ends, for the others it is the new base.
+    fn choose_brightness(&mut self, key: MonitorKey, value: i32) {
+        if self.profile_brightness(&key).is_some() {
+            self.over_profile.brightness.insert(key, value);
+        } else {
+            self.base.insert(key, value);
+            self.manual_change();
+        }
     }
 
     /// Sends whatever differs from what was last sent.
@@ -242,6 +342,10 @@ impl Core {
             let prefs = self.settings.prefs(&key);
             let (value, kelvin) = self.target(&key);
             let (hw, factor) = if m.supports(Feature::Brightness) {
+                if !self.base.contains_key(&key) {
+                    // Its own brightness is not known yet: leave it alone.
+                    continue;
+                }
                 let (hw, f) = color::split_brightness(value);
                 (Some(calibrate(hw, prefs.min, prefs.max)), f)
             } else {
@@ -251,14 +355,16 @@ impl Core {
                 DimMethod::Gamma => (factor, 0),
                 DimMethod::Overlay => (1.0, color::overlay_alpha(factor)),
             };
-            let ramp_id = if kelvin >= KELVIN_NEUTRAL && ramp_factor >= 0.999 {
-                None
-            } else {
-                Some((kelvin, (ramp_factor * 1000.0).round() as u32))
-            };
+            let ramp_id =
+                if self.hardware_only || (kelvin >= KELVIN_NEUTRAL && ramp_factor >= 0.999) {
+                    None
+                } else {
+                    Some((kelvin, (ramp_factor * 1000.0).round() as u32))
+                };
             let last = self.applied.get(&key).copied().unwrap_or_default();
             if let Some(hw) = hw {
                 if last.hw != Some(hw) {
+                    *self.sent.entry(key.clone()).or_insert(0) += 1;
                     self.controller
                         .set_percent(&key, Feature::Brightness, hw, fade_ms);
                 }
@@ -291,6 +397,30 @@ impl Core {
                 },
             );
         }
+        self.note_restore();
+    }
+
+    /// Notes what the screens should go back to if the session ended now.
+    fn note_restore(&self) {
+        let mut list: Restore = Vec::new();
+        if self.idle || self.profile.is_some() {
+            for (key, base) in &self.base {
+                if self.applied.get(key).is_none_or(|a| a.hw.is_none()) {
+                    continue;
+                }
+                if self.idle || self.profile_brightness(key).is_some() {
+                    let prefs = self.settings.prefs(key);
+                    let hw = calibrate((*base).max(0) as u32, prefs.min, prefs.max);
+                    list.push((key.clone(), Feature::Brightness, hw));
+                }
+            }
+            for (key, c) in &self.saved_contrast {
+                list.push((key.clone(), Feature::Contrast, *c));
+            }
+        }
+        if let Ok(mut r) = self.restore.lock() {
+            *r = list;
+        }
     }
 
     fn linked_keys(&self) -> Vec<MonitorKey> {
@@ -312,10 +442,16 @@ impl Core {
             s.night_light = self.settings.night_light;
             s.kelvin = self.settings.kelvin;
         }
-        if !self.shared.demo {
-            if let Err(e) = self.shared.settings().save(&self.shared.dir) {
-                self.pending_notice = Some(format!("The settings could not be saved: {e}"));
-            }
+        // Written at the next tick: dragging the colour slider sends many of these.
+        self.unsaved = true;
+    }
+
+    fn write_settings(&mut self) {
+        if !std::mem::take(&mut self.unsaved) || self.shared.demo {
+            return;
+        }
+        if let Err(e) = self.shared.settings().save(&self.shared.dir) {
+            self.pending_notice = Some(format!("The settings could not be saved: {e}"));
         }
     }
 
@@ -351,6 +487,17 @@ impl Core {
             }
             None => self.settings.night_light = false,
         }
+        // A preset picked while an app profile is active shows at once.
+        if self.profile.is_some() {
+            for m in self.monitors() {
+                if self.profile_brightness(&m.key).is_some() {
+                    if let Some(v) = self.base.get(&m.key).copied() {
+                        self.over_profile.brightness.insert(m.key, v);
+                    }
+                }
+            }
+            self.over_profile.colour = true;
+        }
         self.last_preset = Some(p.name.clone());
         self.manual_change();
         self.save_settings();
@@ -370,17 +517,19 @@ impl Core {
                     None => self.linked_keys(),
                 };
                 for k in keys {
-                    self.base.insert(k, value);
+                    self.choose_brightness(k, value);
                 }
-                self.manual_change();
                 self.apply(self.fade_ms());
             }
             Cmd::Step(delta) => {
                 for k in self.linked_keys() {
-                    let v = self.base.get(&k).copied().unwrap_or(100);
-                    self.base.insert(k, (v + delta).clamp(min, 100));
+                    if !self.base.contains_key(&k) {
+                        // Not known yet: a step from a guess would jump.
+                        continue;
+                    }
+                    let v = self.shown_brightness(&k);
+                    self.choose_brightness(k, (v + delta).clamp(min, 100));
                 }
-                self.manual_change();
                 self.apply(self.fade_ms().min(250));
             }
             Cmd::Feature {
@@ -406,6 +555,7 @@ impl Core {
             }
             Cmd::NightLight(on) => {
                 self.settings.night_light = on;
+                self.over_profile.colour = self.profile.is_some();
                 self.manual_change();
                 self.save_settings();
                 self.apply(0);
@@ -413,6 +563,7 @@ impl Core {
             Cmd::Kelvin(k) => {
                 self.settings.kelvin = k.clamp(crate::settings::KELVIN_MIN, KELVIN_NEUTRAL);
                 self.settings.night_light = true;
+                self.over_profile.colour = self.profile.is_some();
                 self.manual_change();
                 self.save_settings();
                 self.apply(0);
@@ -421,11 +572,8 @@ impl Core {
                 let mut s = self.shared.settings();
                 s.sanitize();
                 self.settings = s;
-                if !self.shared.demo {
-                    if let Err(e) = self.settings.save(&self.shared.dir) {
-                        self.pending_notice = Some(format!("The settings could not be saved: {e}"));
-                    }
-                }
+                self.unsaved = true;
+                self.write_settings();
                 let min = self.settings.min_brightness();
                 for v in self.base.values_mut() {
                     *v = (*v).clamp(min, 100);
@@ -439,6 +587,7 @@ impl Core {
             }
             Cmd::Rescan => {
                 self.controller.rescan();
+                self.controller.refresh(Refresh::Everything);
                 self.display_list = self.displays.displays();
             }
             Cmd::ApplyDisplay { device, change } => {
@@ -515,6 +664,7 @@ impl Core {
     /// Runs the schedule, profiles and idle dimming for this moment.
     pub fn tick(&mut self, inputs: &Inputs) {
         self.sync_monitors();
+        self.write_settings();
         let mut fade = 1000;
         let tz = self.shared.tz.clone();
 
@@ -560,7 +710,10 @@ impl Core {
             .as_ref()
             .and_then(|f| profiles::pick(&self.settings.profiles, f))
             .map(|(i, p)| (i, p.clone()));
-        if picked != self.profile {
+        // "Only the monitor the app is on" follows the app to another screen.
+        let moved = picked.as_ref().is_some_and(|(_, p)| p.only_its_monitor)
+            && self.front.as_ref().and_then(|f| f.monitor.clone()) != self.profile_monitor;
+        if picked != self.profile || moved {
             self.switch_profile(picked);
             fade = 500;
         }
@@ -581,9 +734,11 @@ impl Core {
     }
 
     fn switch_profile(&mut self, picked: Option<(usize, AppProfile)>) {
+        self.over_profile = OverProfile::default();
         // Restore the contrast the previous profile changed.
-        for (key, c) in std::mem::take(&mut self.saved_contrast) {
-            self.controller.set_percent(&key, Feature::Contrast, c, 300);
+        let before = std::mem::take(&mut self.saved_contrast);
+        for (key, c) in &before {
+            self.controller.set_percent(key, Feature::Contrast, *c, 300);
         }
         self.profile_monitor = self.front.as_ref().and_then(|f| f.monitor.clone());
         self.profile = picked;
@@ -597,8 +752,14 @@ impl Core {
                     if p.only_its_monitor && self.profile_monitor.as_deref() != Some(&key) {
                         continue;
                     }
-                    if let Some(l) = s.levels.get(&Feature::Contrast) {
-                        self.saved_contrast.insert(key.clone(), l.percent());
+                    // Straight from one profile to the next: the level now on
+                    // the monitor is still the previous profile's.
+                    let own = before
+                        .get(&key)
+                        .copied()
+                        .or_else(|| s.levels.get(&Feature::Contrast).map(|l| l.percent()));
+                    if let Some(c) = own {
+                        self.saved_contrast.insert(key.clone(), c);
                     }
                     self.controller
                         .set_percent(&key, Feature::Contrast, c.min(100), 300);
@@ -642,7 +803,8 @@ impl Core {
     pub fn headline_brightness(&self) -> Option<i32> {
         self.linked_keys()
             .first()
-            .and_then(|k| self.base.get(k).copied())
+            .filter(|k| self.base.contains_key(*k))
+            .map(|k| self.shown_brightness(k))
     }
 
     /// Writes the engine's part of the live state and wakes the window when it changed.
@@ -652,7 +814,7 @@ impl Core {
             .into_iter()
             .map(|s| {
                 let prefs = self.settings.prefs(&s.monitor.key);
-                let brightness = self.base.get(&s.monitor.key).copied().unwrap_or(100);
+                let brightness = self.shown_brightness(&s.monitor.key);
                 MonitorView {
                     display_name: if prefs.rename.trim().is_empty() {
                         s.monitor.name.clone()
@@ -669,7 +831,11 @@ impl Core {
             .collect();
         monitors.sort_by_key(|m| m.monitor.number);
         let (night_on, kelvin) = self.night();
-        let profile_kelvin = self.profile.as_ref().and_then(|(_, p)| p.kelvin);
+        let profile_kelvin = self
+            .profile
+            .as_ref()
+            .and_then(|(_, p)| p.kelvin)
+            .filter(|_| !self.over_profile.colour);
         let kelvin_now = profiles::effective_kelvin(night_on, kelvin, profile_kelvin);
         let ready = self.controller.ready();
         let changed = self.changed.swap(false, Ordering::SeqCst);
@@ -699,8 +865,15 @@ impl Core {
         }
     }
 
-    /// Stops the controller, which restores every gamma ramp it changed.
-    pub fn shutdown(self) {
+    /// Undoes what is only temporary (idle dimming, an app profile), saves,
+    /// and stops the controller, which restores every gamma ramp it changed.
+    pub fn shutdown(mut self) {
+        if self.idle || self.profile.is_some() {
+            self.idle = false;
+            self.switch_profile(None);
+            self.apply(0);
+        }
+        self.write_settings();
         let Core { controller, .. } = self;
         match Arc::try_unwrap(controller) {
             Ok(c) => c.stop(),
@@ -891,6 +1064,225 @@ mod tests {
         settle(&core);
         assert_eq!(backend.value(demo::KEY_MAIN, Feature::Brightness), Some(55));
         assert_eq!(backend.value(demo::KEY_MAIN, Feature::Contrast), Some(70));
+        core.shutdown();
+    }
+
+    fn front(exe: &str, key: &str) -> Inputs {
+        Inputs {
+            now: demo::now(),
+            front: Some(Foreground {
+                exe: exe.into(),
+                fullscreen: true,
+                monitor: Some(key.into()),
+            }),
+            idle_secs: 0,
+        }
+    }
+
+    fn nobody() -> Inputs {
+        Inputs {
+            now: demo::now(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn contrast_survives_going_from_one_profile_to_the_next() {
+        let mut s = Settings::default();
+        s.profiles = vec![
+            AppProfile {
+                exe: "vlc.exe".into(),
+                contrast: Some(80),
+                ..AppProfile::default()
+            },
+            AppProfile {
+                exe: "game.exe".into(),
+                contrast: Some(40),
+                ..AppProfile::default()
+            },
+        ];
+        let (mut core, backend) = core_with(s);
+        for exe in ["vlc.exe", "game.exe"] {
+            core.tick(&front(exe, demo::KEY_MAIN));
+            settle(&core);
+        }
+        assert_eq!(backend.value(demo::KEY_MAIN, Feature::Contrast), Some(40));
+        core.tick(&nobody());
+        settle(&core);
+        // The user's own contrast, not the first profile's.
+        assert_eq!(backend.value(demo::KEY_MAIN, Feature::Contrast), Some(70));
+        core.shutdown();
+    }
+
+    #[test]
+    fn a_profile_for_one_monitor_follows_the_app() {
+        let mut s = Settings::default();
+        s.profiles = vec![AppProfile {
+            exe: "vlc.exe".into(),
+            brightness: Some(100),
+            only_its_monitor: true,
+            ..AppProfile::default()
+        }];
+        let (mut core, backend) = core_with(s);
+        core.sync_monitors();
+        let side = backend.value(demo::KEY_SIDE, Feature::Brightness);
+        core.tick(&front("vlc.exe", demo::KEY_MAIN));
+        settle(&core);
+        assert_eq!(
+            backend.value(demo::KEY_MAIN, Feature::Brightness),
+            Some(100)
+        );
+        core.tick(&front("vlc.exe", demo::KEY_SIDE));
+        settle(&core);
+        assert_eq!(backend.value(demo::KEY_MAIN, Feature::Brightness), Some(55));
+        assert_eq!(
+            backend.value(demo::KEY_SIDE, Feature::Brightness),
+            Some(100)
+        );
+        core.tick(&nobody());
+        settle(&core);
+        assert_eq!(backend.value(demo::KEY_SIDE, Feature::Brightness), side);
+        core.shutdown();
+    }
+
+    #[test]
+    fn keys_and_sliders_work_while_a_profile_is_active() {
+        let mut s = Settings::default();
+        s.profiles = vec![AppProfile {
+            exe: "vlc.exe".into(),
+            brightness: Some(100),
+            ..AppProfile::default()
+        }];
+        let (mut core, backend) = core_with(s);
+        core.tick(&front("vlc.exe", demo::KEY_MAIN));
+        settle(&core);
+        core.handle(Cmd::Step(-20));
+        core.handle(Cmd::NightLight(true));
+        settle(&core);
+        assert_eq!(backend.value(demo::KEY_MAIN, Feature::Brightness), Some(80));
+        assert!(backend.log().gamma.contains_key(demo::KEY_MAIN));
+        let shown = core.shared.live();
+        let main = shown
+            .monitors
+            .iter()
+            .find(|m| m.monitor.key == demo::KEY_MAIN);
+        assert_eq!(main.unwrap().brightness, 80);
+        // It lasts while the app is in front, and only then.
+        core.tick(&front("vlc.exe", demo::KEY_MAIN));
+        settle(&core);
+        assert_eq!(backend.value(demo::KEY_MAIN, Feature::Brightness), Some(80));
+        core.tick(&nobody());
+        settle(&core);
+        assert_eq!(backend.value(demo::KEY_MAIN, Feature::Brightness), Some(55));
+        core.shutdown();
+    }
+
+    #[test]
+    fn leaving_puts_the_users_own_values_back() {
+        let mut s = Settings::default();
+        s.idle.enabled = true;
+        s.idle.after_minutes = 1;
+        s.idle.brightness = 5;
+        s.profiles = vec![AppProfile {
+            exe: "vlc.exe".into(),
+            contrast: Some(80),
+            ..AppProfile::default()
+        }];
+        s.idle.skip_fullscreen = false;
+        let (mut core, backend) = core_with(s);
+        let mut away = front("vlc.exe", demo::KEY_MAIN);
+        away.idle_secs = 600;
+        core.tick(&away);
+        settle(&core);
+        assert_eq!(backend.value(demo::KEY_MAIN, Feature::Brightness), Some(5));
+        // What the service puts back when Windows shuts down.
+        let restore = core.restore.lock().unwrap().clone();
+        assert!(restore.contains(&(demo::KEY_MAIN.into(), Feature::Brightness, 55)));
+        assert!(restore.contains(&(demo::KEY_MAIN.into(), Feature::Contrast, 70)));
+        assert!(!restore.iter().any(|r| r.0 == demo::KEY_TV));
+        core.shutdown();
+        assert_eq!(backend.value(demo::KEY_MAIN, Feature::Brightness), Some(55));
+        assert_eq!(backend.value(demo::KEY_MAIN, Feature::Contrast), Some(70));
+    }
+
+    #[test]
+    fn goes_on_from_a_brightness_changed_elsewhere() {
+        let (mut core, backend) = core_with(Settings::default());
+        core.tick(&nobody());
+        backend.put(demo::KEY_LAPTOP, Feature::Brightness, 20, 100);
+        core.controller.refresh(Refresh::Poll);
+        settle(&core);
+        core.tick(&nobody());
+        settle(&core);
+        assert_eq!(core.base[demo::KEY_LAPTOP], 20);
+        assert!(backend.log().writes.is_empty(), "nothing is written back");
+        core.handle(Cmd::Step(10));
+        settle(&core);
+        assert_eq!(
+            backend.value(demo::KEY_LAPTOP, Feature::Brightness),
+            Some(30)
+        );
+        core.shutdown();
+    }
+
+    #[test]
+    fn a_newer_value_of_ours_wins_over_a_change_elsewhere() {
+        let (mut core, backend) = core_with(Settings::default());
+        core.tick(&nobody());
+        backend.put(demo::KEY_LAPTOP, Feature::Brightness, 20, 100);
+        core.controller.refresh(Refresh::Poll);
+        core.handle(Cmd::Brightness {
+            key: Some(demo::KEY_LAPTOP.into()),
+            value: 77,
+        });
+        settle(&core);
+        core.tick(&nobody());
+        settle(&core);
+        assert_eq!(core.base[demo::KEY_LAPTOP], 77);
+        assert_eq!(
+            backend.value(demo::KEY_LAPTOP, Feature::Brightness),
+            Some(77)
+        );
+        core.shutdown();
+    }
+
+    #[test]
+    fn a_monitor_that_does_not_tell_its_brightness_is_left_alone() {
+        // A monitor still waking up at sign-in: it lists brightness but does
+        // not answer yet.
+        let mut m = demo::monitors().remove(1);
+        m.features = vec![Feature::Brightness];
+        let backend = MockBackend::new(vec![m]);
+        backend.forget(demo::KEY_MAIN, Feature::Brightness);
+        let mut core = Core::new(
+            Arc::new(Shared::new(
+                std::env::temp_dir(),
+                Settings::default(),
+                demo::tz(),
+                true,
+            )),
+            Box::new(backend.clone()),
+            Box::new(MockDisplays::new(demo::displays())),
+            Box::new(|| {}),
+        );
+        settle(&core);
+        core.tick(&nobody());
+        settle(&core);
+        core.handle(Cmd::Step(10));
+        settle(&core);
+        assert!(
+            backend.log().writes.is_empty(),
+            "{:?}",
+            backend.log().writes
+        );
+        // It answers now: its own value is the starting point.
+        backend.put(demo::KEY_MAIN, Feature::Brightness, 35, 100);
+        core.controller.refresh(Refresh::Poll);
+        settle(&core);
+        core.tick(&nobody());
+        settle(&core);
+        assert_eq!(core.base[demo::KEY_MAIN], 35);
+        assert!(backend.log().writes.is_empty());
         core.shutdown();
     }
 

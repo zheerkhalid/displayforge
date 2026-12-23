@@ -6,7 +6,7 @@ use crate::mock::{MockBackend, MockDisplays};
 use crate::model::{
     Capabilities, Connection, DisplayState, EdidInfo, Feature, HdrState, Level, Monitor, PxRect,
 };
-use crate::settings::{AppProfile, Location, Settings, Trigger, KELVIN_NEUTRAL};
+use crate::settings::{AppProfile, HotAction, Hotkey, Location, Settings, Trigger, KELVIN_NEUTRAL};
 use crate::timeutil::{days_from_civil, FixedTz, Tz};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -311,6 +311,15 @@ pub fn settings() -> Settings {
     for h in s.hotkeys.iter_mut().take(5) {
         h.enabled = true;
     }
+    s.hotkeys.push(Hotkey {
+        action: HotAction::Input {
+            monitor: KEY_MAIN.into(),
+            name: "Arcline 27Q".into(),
+            code: 0x11,
+        },
+        keys: "Ctrl+Alt+F1".into(),
+        enabled: true,
+    });
     s
 }
 

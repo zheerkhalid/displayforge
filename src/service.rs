@@ -4,10 +4,11 @@
 //! commands, timers and system notifications. `run_headless` drives the
 //! same [`Core`] without touching the system (demo, screenshots).
 
+use crate::control::Refresh;
 use crate::engine::{Cmd, Shared, UiRequest};
 use crate::hw::overlay::Overlay;
-use crate::model::{Backend, DisplayConfig, MonitorKey};
-use crate::policy::{Core, Inputs};
+use crate::model::{Backend, DisplayConfig, Feature, MonitorKey};
+use crate::policy::{Core, Inputs, Restore};
 use crate::settings::HotAction;
 use crate::sys::wide;
 use std::cell::RefCell;
@@ -34,8 +35,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetTimer, SetWindowsHookExW, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, HHOOK,
     HMENU, IDI_APPLICATION, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, MSLLHOOKSTRUCT,
     SMTO_ABORTIFHUNG, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WH_MOUSE_LL, WM_APP,
-    WM_COPYDATA, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEWHEEL,
-    WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_COPYDATA, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+    WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW,
+    WS_POPUP,
 };
 
 pub const WINDOW_CLASS: PCWSTR = w!("DisplayForge.Engine");
@@ -75,6 +77,25 @@ thread_local! {
     static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
     static TASKBAR_MSG: RefCell<u32> = const { RefCell::new(0) };
     static TRAY_WINDOW: RefCell<isize> = const { RefCell::new(0) };
+    /// What to do when Windows shuts down or the user signs out.
+    static SESSION_END: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+}
+
+/// Puts back what idle dimming or an app profile changed; otherwise the
+/// monitors keep it, and the next start takes it for the user's own choice.
+fn put_back(controller: &crate::control::Controller, restore: &std::sync::Mutex<Restore>) {
+    let list = restore
+        .lock()
+        .map(|mut r| std::mem::take(&mut *r))
+        .unwrap_or_default();
+    if list.is_empty() {
+        return;
+    }
+    for (key, feature, percent) in list {
+        controller.set_percent(&key, feature, percent, 0);
+    }
+    // Windows allows about five seconds.
+    controller.wait_idle(Duration::from_secs(3));
 }
 
 fn push(e: Event) {
@@ -230,6 +251,17 @@ unsafe extern "system" fn wnd_proc(
                 push(Event::Text(crate::sys::from_wide(units)));
             }
             LRESULT(1)
+        }
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                // The process may be ended as soon as this returns.
+                SESSION_END.with(|f| {
+                    if let Some(f) = f.borrow().as_ref() {
+                        f();
+                    }
+                });
+            }
+            LRESULT(0)
         }
         WM_WAKE => LRESULT(0),
         _ => {
@@ -400,8 +432,19 @@ pub fn run(
         let mut hook = set_hook(core.settings.scroll_on_tray, None);
         let mut overlays: BTreeMap<MonitorKey, Dim> = BTreeMap::new();
         SetTimer(window, TIMER_TICK, TICK_MS, None);
-        let mut last_apps = Instant::now() - Duration::from_secs(60);
+        // Not "a minute ago": that time does not exist (and panics) when
+        // DisplayForge starts within a minute of the PC.
+        let mut last_apps: Option<Instant> = None;
+        let mut last_refresh = Instant::now();
+        let mut window_was_open = false;
         let mut running = true;
+        {
+            let controller = core.controller.clone();
+            let restore = core.restore.clone();
+            SESSION_END.with(|f| {
+                *f.borrow_mut() = Some(Box::new(move || put_back(&controller, &restore)));
+            });
+        }
 
         let mut msg = MSG::default();
         while running && GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
@@ -482,9 +525,25 @@ pub fn run(
                     Event::TaskbarCreated => tray.show(),
                     Event::Tick => {
                         let front = core.front_from(crate::foreground::current());
-                        if shared.is_window_open() && last_apps.elapsed() > Duration::from_secs(5) {
+                        let open = shared.is_window_open();
+                        if open && last_apps.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
                             core.running_apps = Some(crate::foreground::running_apps());
-                            last_apps = Instant::now();
+                            last_apps = Some(Instant::now());
+                        }
+                        // Notice brightness changed with the laptop's keys or
+                        // the monitor's buttons.
+                        let every = Duration::from_secs(if open { 3 } else { 10 });
+                        if open && !window_was_open {
+                            core.controller.refresh(Refresh::Brightness);
+                            last_refresh = Instant::now();
+                        } else if last_refresh.elapsed() >= every {
+                            core.controller.refresh(Refresh::Poll);
+                            last_refresh = Instant::now();
+                        }
+                        window_was_open = open;
+                        if !tray.shown {
+                            // The taskbar was not ready yet (right after signing in).
+                            tray.show();
                         }
                         let inputs = Inputs {
                             now: shared.now(),
@@ -518,6 +577,8 @@ pub fn run(
         window_slot.store(0, Ordering::SeqCst);
         TRAY_WINDOW.with(|w| *w.borrow_mut() = 0);
         let _ = DestroyWindow(window);
+        // It holds the controller, which `shutdown` stops.
+        SESSION_END.with(|f| *f.borrow_mut() = None);
         core.shutdown();
     }
 }
@@ -652,6 +713,13 @@ fn hotkey_action(
         }
         HotAction::ScreensOff => crate::hw::screens_off(),
         HotAction::OpenFlyout => route(shared, requests, UiRequest::Flyout),
+        HotAction::Input { monitor, code, .. } => {
+            core.handle(Cmd::Feature {
+                key: monitor,
+                feature: Feature::InputSource,
+                value: code as u32,
+            });
+        }
     }
 }
 
@@ -693,7 +761,8 @@ unsafe fn tray_menu(window: HWND, core: &Core) -> Option<usize> {
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     if let Ok(sub) = CreatePopupMenu() {
         for (i, p) in core.settings.presets.iter().enumerate().take(20) {
-            let name = wide(&p.name);
+            // "&" would underline the next letter instead of showing.
+            let name = wide(&p.name.replace('&', "&&"));
             let _ = AppendMenuW(sub, MF_STRING, MENU_PRESET + i, PCWSTR(name.as_ptr()));
         }
         let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("Presets"));
@@ -743,7 +812,7 @@ pub fn run_headless(
     _requests: Sender<UiRequest>,
 ) {
     let mut core = Core::new(shared.clone(), backend, displays, Box::new(|| {}));
-    let mut last_tick = Instant::now() - Duration::from_secs(1);
+    let mut last_tick: Option<Instant> = None;
     loop {
         match commands.recv_timeout(Duration::from_millis(100)) {
             Ok(Cmd::Quit) | Err(RecvTimeoutError::Disconnected) => break,
@@ -752,8 +821,8 @@ pub fn run_headless(
             }
             Err(RecvTimeoutError::Timeout) => {}
         }
-        if last_tick.elapsed() >= Duration::from_millis(TICK_MS as u64) {
-            last_tick = Instant::now();
+        if last_tick.is_none_or(|t| t.elapsed() >= Duration::from_millis(TICK_MS as u64)) {
+            last_tick = Some(Instant::now());
             core.tick(&Inputs {
                 now: shared.now(),
                 front: None,
@@ -797,5 +866,25 @@ mod tests {
         ));
         assert!(parse_handover("brightness x").is_none());
         assert!(parse_handover("format c:").is_none());
+    }
+
+    #[test]
+    fn the_end_of_the_session_puts_temporary_values_back() {
+        use crate::mock::MockBackend;
+        let backend = MockBackend::new(crate::demo::monitors());
+        let c = crate::control::Controller::start(Box::new(backend.clone()), Box::new(|| {}));
+        assert!(c.wait_idle(Duration::from_secs(5)));
+        let restore = std::sync::Mutex::new(vec![(
+            crate::demo::KEY_MAIN.to_string(),
+            Feature::Brightness,
+            35,
+        )]);
+        put_back(&c, &restore);
+        assert_eq!(
+            backend.value(crate::demo::KEY_MAIN, Feature::Brightness),
+            Some(35)
+        );
+        assert!(restore.lock().unwrap().is_empty());
+        c.stop();
     }
 }

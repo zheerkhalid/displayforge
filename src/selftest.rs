@@ -260,6 +260,8 @@ fn run_in(dir: &std::path::Path) -> Result<Vec<String>, String> {
 
     // 9. Settings saved, exported and imported.
     core.handle(Cmd::Kelvin(3800));
+    // Saved at the next tick, not on every step of a dragged slider.
+    core.tick(&idle(0));
     let saved = Settings::load(dir);
     let json = saved.to_json();
     r.check(
